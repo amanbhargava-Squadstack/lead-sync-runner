@@ -43,6 +43,9 @@ import json
 import logging
 import os
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -102,6 +105,14 @@ RUN_SLOT = os.environ.get("RUN_SLOT", "").strip().lower()
 API_ENDPOINT = "https://api.squadstack.com/voice/crm-integration-v2/54WJG01/lead-upserted"
 API_TOKEN = os.environ.get("SQUADSTACK_API_TOKEN")  # set this env var before running - don't hardcode the token here
 CAMPAIGN_ID = "9527"
+
+# Parallel pushing: how many leads are sent to SquadStack at the same time.
+# 8 turns a 6,000-lead batch from ~80 min into ~10 min. Override with the
+# PUSH_WORKERS env var (e.g. drop to 4 if SquadStack starts returning 429).
+PUSH_WORKERS = max(1, int(os.environ.get("PUSH_WORKERS", "8")))
+# Archive rows are written to disk in chunks of this size, so a run that
+# dies midway still leaves almost everything it pushed in the archive.
+ARCHIVE_FLUSH_EVERY = 100
 
 DAILY_LEAD_CAP = 1000  # NOT enforced by main() anymore (cap removed) - kept only so check/cap helper scripts still import cleanly
 SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL")  # set this env var to enable Slack alerts
@@ -360,7 +371,13 @@ def push_lead(payload: dict, session: requests.Session) -> tuple:
     # names or phone numbers. Only lead_id and HTTP status are logged; the
     # full error text goes to failed_leads.csv in the PRIVATE data repo.
     try:
-        resp = session.post(API_ENDPOINT, headers=headers, json=payload, timeout=15)
+        # 429 = rate limited: the lead was NOT accepted, so it's safe to
+        # wait and try again (max 3 attempts) instead of marking it failed.
+        for attempt in range(3):
+            resp = session.post(API_ENDPOINT, headers=headers, json=payload, timeout=15)
+            if resp.status_code != 429:
+                break
+            time.sleep(2 * (attempt + 1))
         if resp.status_code == 200:
             log.info("Lead pushed OK (lead_id=%s)", lead_id)
             return True, ""
@@ -822,6 +839,40 @@ def append_failed_lead(date_str: str, payload: dict, error_detail: str):
         writer.writerow(row)
 
 
+def archive_lead_rows(date_str: str, rows: list):
+    """
+    Batch version of archive_lead_row: appends many (payload, status)
+    rows in one file open. The header check runs once per call instead
+    of once per lead (it re-reads the whole day's file each time, which
+    got very slow on 6,000+ lead days).
+    """
+    if not rows:
+        return
+    archive_file = ARCHIVE_DIR / f"{date_str}.csv"
+    _upgrade_csv_header(archive_file, ARCHIVE_COLUMNS)
+    is_new_file = not archive_file.exists()
+    with open(archive_file, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=ARCHIVE_COLUMNS)
+        if is_new_file:
+            writer.writeheader()
+        for payload, status in rows:
+            writer.writerow({"status": status, **payload})
+
+
+def append_failed_leads(date_str: str, rows: list):
+    """Batch version of append_failed_lead: rows = [(payload, error_detail), ...]."""
+    if not rows:
+        return
+    _upgrade_csv_header(FAILED_LEADS_FILE, FAILED_LEADS_COLUMNS)
+    is_new_file = not FAILED_LEADS_FILE.exists()
+    with open(FAILED_LEADS_FILE, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=FAILED_LEADS_COLUMNS)
+        if is_new_file:
+            writer.writeheader()
+        for payload, error_detail in rows:
+            writer.writerow({"date": date_str, "error": error_detail, **payload})
+
+
 def update_daily_summary(date_str: str, new_leads: int, pushed: int, capped: int, failed: int, not_pushed: int = 0):
     """
     Maintains leads_archive/daily_counts.csv - one row per date with
@@ -1052,56 +1103,116 @@ def main():
     total, pushed, skipped, failed, not_pushed_count = 0, 0, 0, 0, 0
     retry_failed = 0  # leads that failed in an earlier run and failed again now
 
-    with requests.Session() as session:
-        for raw_row in rows:
-            total += 1
-            booking_id = (raw_row.get("BOOKING_ORDER_ID") or "").strip()
+    # ---- Pass 1 (fast, no network): dedup + build payloads -------------
+    to_push = []            # [(booking_id, payload), ...]
+    not_pushed_rows = []    # paused runs: [(payload, "not_pushed"), ...]
+    for raw_row in rows:
+        total += 1
+        booking_id = (raw_row.get("BOOKING_ORDER_ID") or "").strip()
 
-            if not booking_id:
-                log.warning("Row %s missing BOOKING_ORDER_ID, skipping", total)
+        if not booking_id:
+            log.warning("Row %s missing BOOKING_ORDER_ID, skipping", total)
+            skipped += 1
+            continue
+
+        if booking_id in seen_ids or booking_id in handled_this_run:
+            skipped += 1
+            continue
+        handled_this_run.add(booking_id)
+
+        enriched_row = transform_row(raw_row)
+        payload = build_payload(enriched_row)
+
+        # PAUSED: never call the API. Archive with status "not_pushed"
+        # so the lead's data is visible and preserved, but only once
+        # per lead - not_pushed_logged_ids avoids re-writing the same
+        # lead every single run for as long as the pause lasts. Once
+        # resumed, these leads aren't in seen_ids yet, so they'll be
+        # picked up and actually pushed normally on the next run.
+        if is_paused:
+            if booking_id in not_pushed_logged_ids:
                 skipped += 1
                 continue
+            not_pushed_count += 1
+            not_pushed_rows.append((payload, "not_pushed"))
+            not_pushed_logged_ids.add(booking_id)
+            continue
 
-            if booking_id in seen_ids or booking_id in handled_this_run:
-                skipped += 1
-                continue
-            handled_this_run.add(booking_id)
+        to_push.append((booking_id, payload))
 
-            enriched_row = transform_row(raw_row)
-            payload = build_payload(enriched_row)
+    archive_lead_rows(today_str, not_pushed_rows)
 
-            # PAUSED: never call the API. Archive with status "not_pushed"
-            # so the lead's data is visible and preserved, but only once
-            # per lead - not_pushed_logged_ids avoids re-writing the same
-            # lead every single run for as long as the pause lasts. Once
-            # resumed, these leads aren't in seen_ids yet, so they'll be
-            # picked up and actually pushed normally on the next run.
-            if is_paused:
-                if booking_id in not_pushed_logged_ids:
-                    skipped += 1
-                    continue
-                not_pushed_count += 1
-                archive_lead_row(today_str, payload, status="not_pushed")
-                not_pushed_logged_ids.add(booking_id)
-                continue
+    # ---- Pass 2: push in parallel ----------------------------------------
+    # Network calls run on PUSH_WORKERS threads (one HTTP session each).
+    # All file writes and counters stay on this main thread, so there are
+    # no races on the archive / seen-ids files.
+    if to_push:
+        log.info("Pushing %s lead(s) with %s parallel workers...", len(to_push), PUSH_WORKERS)
+        push_started = time.monotonic()
 
-            success, error_detail = push_lead(payload, session)
-            if success:
-                pushed += 1
-                append_seen_id(booking_id)
-                seen_ids.add(booking_id)
-                daily_state["count"] += 1
-                save_daily_state(daily_state)
-                archive_lead_row(today_str, payload, status="pushed")
-            else:
-                if booking_id in previously_failed_ids:
-                    # Already reported when it first failed - retry quietly.
-                    retry_failed += 1
-                    log.info("Lead lead_id=%s failed again (already reported earlier).", booking_id)
-                    continue
-                failed += 1
-                archive_lead_row(today_str, payload, status="failed")
-                append_failed_lead(today_str, payload, error_detail)
+        thread_local = threading.local()
+        all_sessions = []
+        sessions_lock = threading.Lock()
+
+        def _push_one(payload):
+            sess = getattr(thread_local, "session", None)
+            if sess is None:
+                sess = requests.Session()
+                thread_local.session = sess
+                with sessions_lock:
+                    all_sessions.append(sess)
+            return push_lead(payload, sess)
+
+        archive_buffer = []   # [(payload, status), ...]
+        failed_buffer = []    # [(payload, error_detail), ...]
+        seen_buffer = []      # booking ids
+
+        def _flush():
+            archive_lead_rows(today_str, archive_buffer)
+            append_failed_leads(today_str, failed_buffer)
+            if seen_buffer:
+                with open(SEEN_IDS_FILE, "a") as f:
+                    f.write("".join(bid + "\n" for bid in seen_buffer))
+            save_daily_state(daily_state)
+            archive_buffer.clear(); failed_buffer.clear(); seen_buffer.clear()
+
+        done = 0
+        try:
+            with ThreadPoolExecutor(max_workers=PUSH_WORKERS) as pool:
+                futures = {pool.submit(_push_one, payload): (bid, payload) for bid, payload in to_push}
+                for fut in as_completed(futures):
+                    booking_id, payload = futures[fut]
+                    try:
+                        success, error_detail = fut.result()
+                    except Exception as e:  # never let one bad lead kill the run
+                        success, error_detail = False, f"Unexpected error: {type(e).__name__}"
+                        log.error("Unexpected error pushing lead_id=%s: %s", booking_id, type(e).__name__)
+
+                    if success:
+                        pushed += 1
+                        seen_ids.add(booking_id)
+                        seen_buffer.append(booking_id)
+                        daily_state["count"] += 1
+                        archive_buffer.append((payload, "pushed"))
+                    elif booking_id in previously_failed_ids:
+                        # Already reported when it first failed - retry quietly.
+                        retry_failed += 1
+                        log.info("Lead lead_id=%s failed again (already reported earlier).", booking_id)
+                    else:
+                        failed += 1
+                        archive_buffer.append((payload, "failed"))
+                        failed_buffer.append((payload, error_detail))
+
+                    done += 1
+                    if done % ARCHIVE_FLUSH_EVERY == 0:
+                        _flush()
+                        log.info("Progress: %s/%s processed (pushed=%s failed=%s)", done, len(to_push), pushed, failed)
+        finally:
+            _flush()
+            for sess in all_sessions:
+                sess.close()
+
+        log.info("Push phase finished in %.1fs for %s lead(s).", time.monotonic() - push_started, len(to_push))
 
     update_daily_summary(
         today_str, new_leads=total - skipped - retry_failed, pushed=pushed, capped=0,
