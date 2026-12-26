@@ -94,6 +94,9 @@ PIPELINE_STATUS_FILE = ARCHIVE_DIR / "pipeline_status.json"
 # Tracks, per hourly batch, whether any run found new leads and whether
 # the one "no new leads this hour" message has gone out (committed).
 HOUR_STATE_FILE = ARCHIVE_DIR / "hour_state.json"
+# Count of leads the :55 retry run rescued from failed_leads.csv since the
+# last Slack summary - reported as one extra line in the next summary.
+RETRY_NOTE_FILE = ARCHIVE_DIR / "retry_recovered.json"
 
 # Which scheduled tick started this run, passed in by the Cloudflare
 # Worker via repository_dispatch client_payload.slot:
@@ -1015,7 +1018,145 @@ def maybe_auto_pause_for_cap_timeout():
     )
 
 
+
+# ----------------------------------------------------------------------------
+# :55 RETRY RUN - re-push failed leads that failed for a temporary reason
+# ----------------------------------------------------------------------------
+
+def is_transient_error(error_detail: str) -> bool:
+    """
+    True when a push failed because SquadStack was busy/unreachable
+    (timeout, connection error, HTTP 5xx, HTTP 429) - i.e. the lead's data
+    is fine and it's worth trying again. HTTP 400 and other 4xx are real
+    rejections of the data and are never retried by the :55 run.
+    """
+    e = (error_detail or "").strip()
+    return (e.startswith("Request error")
+            or e.startswith("HTTP 5")
+            or e.startswith("HTTP 429")
+            or e.startswith("Unexpected error"))
+
+
+def _load_retry_note() -> int:
+    try:
+        return int(json.loads(RETRY_NOTE_FILE.read_text()).get("count", 0))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return 0
+
+
+def _save_retry_note(count: int):
+    RETRY_NOTE_FILE.write_text(json.dumps({"count": count}))
+
+
+def run_failed_leads_retry():
+    """
+    Slot "retry" (the :55 run). Does NOT read SFTP. Re-pushes only leads
+    from THIS hour's batch (failed in this hour's :45 / :50 runs - their
+    ids are kept in hour_state.json) that:
+      - failed for a temporary reason (timeout / server error), not bad data,
+      - have not been pushed since (not in seen ids).
+    Leads from earlier hours are never retried here - a lead is only worth
+    dialling within its own hour. Never posts to Slack on its own; the
+    number rescued is added as a line to the next hourly summary.
+    """
+    pause_status = is_pipeline_paused()
+    if pause_status["paused"]:
+        log.info("Retry run: pipeline is PAUSED - not pushing anything.")
+        return
+
+    if not FAILED_LEADS_FILE.exists():
+        log.info("Retry run: no failed_leads.csv yet - nothing to retry.")
+        return
+
+    batch_hour = current_batch_hour()
+    hour_failed_ids = set(load_hour_state(batch_hour).get("failed_ids", []))
+    if not hour_failed_ids:
+        log.info("Retry run: no failed leads in this hour's batch (%s) - nothing to retry.", batch_hour)
+        return
+
+    seen_ids = load_seen_ids()
+
+    # Latest failure row per lead_id wins (a lead could be listed more than once).
+    latest = {}
+    with open(FAILED_LEADS_FILE, "r", newline="") as f:
+        for row in csv.DictReader(f):
+            lead_id = (row.get("lead_id") or "").strip()
+            if lead_id:
+                latest[lead_id] = row
+
+    candidates = []
+    bad_data = 0
+    for lead_id, row in latest.items():
+        if lead_id not in hour_failed_ids or lead_id in seen_ids:
+            continue
+        if not is_transient_error(row.get("error", "")):
+            bad_data += 1
+            continue
+        payload = {k: row.get(k, "") for k in ARCHIVE_COLUMNS[1:]}  # same keys build_payload() sends
+        candidates.append((lead_id, payload))
+
+    log.info("Retry run (batch %s): %s failed lead(s) with a temporary error to retry; %s skipped as bad data (HTTP 4xx).",
+             batch_hour, len(candidates), bad_data)
+    if not candidates:
+        return
+
+    daily_state = load_daily_state()
+    today_str = daily_state["date"]
+    recovered, still_failing = 0, 0
+    archive_rows, new_seen = [], []
+
+    thread_local = threading.local()
+    all_sessions = []
+    sessions_lock = threading.Lock()
+
+    def _push_one(payload):
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            thread_local.session = sess
+            with sessions_lock:
+                all_sessions.append(sess)
+        return push_lead(payload, sess)
+
+    try:
+        # Gentle: 2 at a time - these leads failed because the API was busy.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {pool.submit(_push_one, payload): (lid, payload) for lid, payload in candidates}
+            for fut in as_completed(futures):
+                lead_id, payload = futures[fut]
+                try:
+                    success, _ = fut.result()
+                except Exception as e:
+                    success = False
+                    log.error("Retry run: unexpected error for lead_id=%s: %s", lead_id, type(e).__name__)
+                if success:
+                    recovered += 1
+                    new_seen.append(lead_id)
+                    archive_rows.append((payload, "pushed"))
+                    daily_state["count"] += 1
+                else:
+                    still_failing += 1
+    finally:
+        for sess in all_sessions:
+            sess.close()
+        archive_lead_rows(today_str, archive_rows)
+        if new_seen:
+            with open(SEEN_IDS_FILE, "a") as f:
+                f.write("".join(lid + "\n" for lid in new_seen))
+        save_daily_state(daily_state)
+        if recovered:
+            update_daily_summary(today_str, new_leads=0, pushed=recovered, capped=0, failed=0, not_pushed=0)
+            _save_retry_note(_load_retry_note() + recovered)
+
+    log.info("Retry run complete: recovered=%s still_failing=%s daily_count=%s",
+             recovered, still_failing, daily_state["count"])
+
+
 def main():
+    if RUN_SLOT == "retry":
+        run_failed_leads_retry()
+        return
+
     # Cap removed: no cap-timeout auto-pause, no capped status, no cap alert.
     pause_status = is_pipeline_paused()
     is_paused = pause_status["paused"]
@@ -1103,6 +1244,7 @@ def main():
     total, pushed, skipped, failed, not_pushed_count = 0, 0, 0, 0, 0
     retry_failed = 0  # leads that failed in an earlier run and failed again now
     recovered = 0     # leads that failed in an earlier run and went through now
+    failed_ids_this_run = []  # new failures - remembered for this hour's :55 retry run
 
     # ---- Pass 1 (fast, no network): dedup + build payloads -------------
     to_push = []            # [(booking_id, payload), ...]
@@ -1202,6 +1344,7 @@ def main():
                 log.info("Lead lead_id=%s failed again (already reported earlier).", booking_id)
             else:
                 failed += 1
+                failed_ids_this_run.append(booking_id)
                 archive_buffer.append((payload, "failed"))
                 failed_buffer.append((payload, error_detail))
 
@@ -1269,6 +1412,8 @@ def main():
     batch_hour = current_batch_hour()
     hour_state = load_hour_state(batch_hour)
     hour_state["new_leads"] = int(hour_state.get("new_leads", 0)) + new_this_run
+    if failed_ids_this_run:
+        hour_state["failed_ids"] = sorted(set(hour_state.get("failed_ids", [])) | set(failed_ids_this_run))
 
     post_summary = True
     if is_scheduled and new_this_run == 0:
@@ -1311,6 +1456,10 @@ def main():
             summary_lines.append(f"({retry_failed} lead(s) from earlier runs are still failing - already reported.)")
         if recovered:
             summary_lines.append(f"({recovered} lead(s) that failed earlier went through on retry.)")
+        rescued_at_55 = _load_retry_note()
+        if rescued_at_55:
+            summary_lines.append(f"({rescued_at_55} failed lead(s) were pushed by the :55 retry run since the last update.)")
+            _save_retry_note(0)
     send_slack_message_with_control_buttons("\n".join(summary_lines))
 
 
