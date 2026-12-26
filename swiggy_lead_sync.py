@@ -1102,6 +1102,7 @@ def main():
 
     total, pushed, skipped, failed, not_pushed_count = 0, 0, 0, 0, 0
     retry_failed = 0  # leads that failed in an earlier run and failed again now
+    recovered = 0     # leads that failed in an earlier run and went through now
 
     # ---- Pass 1 (fast, no network): dedup + build payloads -------------
     to_push = []            # [(booking_id, payload), ...]
@@ -1176,10 +1177,40 @@ def main():
             save_daily_state(daily_state)
             archive_buffer.clear(); failed_buffer.clear(); seen_buffer.clear()
 
-        done = 0
-        try:
-            with ThreadPoolExecutor(max_workers=PUSH_WORKERS) as pool:
-                futures = {pool.submit(_push_one, payload): (bid, payload) for bid, payload in to_push}
+        def _is_transient(error_detail: str) -> bool:
+            # Timeouts / connection drops / 5xx / 429 are SquadStack being busy,
+            # not bad lead data - worth another try in this same run. HTTP 400
+            # etc. are real rejections and are not retried here.
+            return (error_detail.startswith("Request error")
+                    or error_detail.startswith("HTTP 5")
+                    or error_detail.startswith("HTTP 429")
+                    or error_detail.startswith("Unexpected error"))
+
+        def _record(booking_id, payload, success, error_detail):
+            nonlocal pushed, failed, retry_failed, recovered
+            if success:
+                pushed += 1
+                if booking_id in previously_failed_ids:
+                    recovered += 1
+                seen_ids.add(booking_id)
+                seen_buffer.append(booking_id)
+                daily_state["count"] += 1
+                archive_buffer.append((payload, "pushed"))
+            elif booking_id in previously_failed_ids:
+                # Already reported when it first failed - retry quietly.
+                retry_failed += 1
+                log.info("Lead lead_id=%s failed again (already reported earlier).", booking_id)
+            else:
+                failed += 1
+                archive_buffer.append((payload, "failed"))
+                failed_buffer.append((payload, error_detail))
+
+        def _run_pool(items, workers, label):
+            """Push items in parallel; returns [(bid, payload, error_detail)] that hit a transient error."""
+            transient = []
+            done = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(_push_one, payload): (bid, payload) for bid, payload in items}
                 for fut in as_completed(futures):
                     booking_id, payload = futures[fut]
                     try:
@@ -1188,25 +1219,29 @@ def main():
                         success, error_detail = False, f"Unexpected error: {type(e).__name__}"
                         log.error("Unexpected error pushing lead_id=%s: %s", booking_id, type(e).__name__)
 
-                    if success:
-                        pushed += 1
-                        seen_ids.add(booking_id)
-                        seen_buffer.append(booking_id)
-                        daily_state["count"] += 1
-                        archive_buffer.append((payload, "pushed"))
-                    elif booking_id in previously_failed_ids:
-                        # Already reported when it first failed - retry quietly.
-                        retry_failed += 1
-                        log.info("Lead lead_id=%s failed again (already reported earlier).", booking_id)
+                    if not success and label == "main" and _is_transient(error_detail):
+                        transient.append((booking_id, payload))
                     else:
-                        failed += 1
-                        archive_buffer.append((payload, "failed"))
-                        failed_buffer.append((payload, error_detail))
+                        _record(booking_id, payload, success, error_detail)
 
                     done += 1
                     if done % ARCHIVE_FLUSH_EVERY == 0:
                         _flush()
-                        log.info("Progress: %s/%s processed (pushed=%s failed=%s)", done, len(to_push), pushed, failed)
+                        log.info("Progress (%s): %s/%s processed (pushed=%s failed=%s)",
+                                 label, done, len(items), pushed, failed)
+            return transient
+
+        try:
+            to_retry = _run_pool(to_push, PUSH_WORKERS, "main")
+            _flush()
+            # Second chance, inside this same run, for leads that only hit a
+            # timeout / server error. Done gently (2 at a time, after a pause)
+            # so a busy SquadStack API gets breathing room. Most of these used
+            # to go through on the :50 run - now they go through here instead.
+            if to_retry:
+                log.info("Retrying %s lead(s) that hit a timeout/server error, after a 20s pause...", len(to_retry))
+                time.sleep(20)
+                _run_pool(to_retry, 2, "retry")
         finally:
             _flush()
             for sess in all_sessions:
@@ -1215,20 +1250,22 @@ def main():
         log.info("Push phase finished in %.1fs for %s lead(s).", time.monotonic() - push_started, len(to_push))
 
     update_daily_summary(
-        today_str, new_leads=total - skipped - retry_failed, pushed=pushed, capped=0,
+        today_str, new_leads=total - skipped - retry_failed - recovered, pushed=pushed, capped=0,
         failed=failed, not_pushed=not_pushed_count
     )
 
     log.info(
         "Run complete. paused=%s total=%s pushed=%s skipped(already seen/logged)=%s failed=%s "
-        "not_pushed(paused)=%s still_failing_from_earlier=%s daily_count=%s",
-        is_paused, total, pushed, skipped, failed, not_pushed_count, retry_failed, daily_state["count"]
+        "not_pushed(paused)=%s still_failing_from_earlier=%s earlier_failures_now_pushed=%s daily_count=%s",
+        is_paused, total, pushed, skipped, failed, not_pushed_count, retry_failed, recovered, daily_state["count"]
     )
 
     # ---- Decide whether this run posts to Slack -------------------------
-    # new_this_run = leads this run actually acted on (pushed, failed or
-    # archived as not_pushed). Pure duplicates don't count.
-    new_this_run = pushed + failed + not_pushed_count
+    # new_this_run = NEW leads this run acted on (pushed, failed or archived
+    # as not_pushed). Pure duplicates don't count, and neither do earlier
+    # failures that went through on retry - those are not a new batch, so
+    # they never make the :50 run post on their own.
+    new_this_run = (pushed - recovered) + failed + not_pushed_count
     batch_hour = current_batch_hour()
     hour_state = load_hour_state(batch_hour)
     hour_state["new_leads"] = int(hour_state.get("new_leads", 0)) + new_this_run
@@ -1272,6 +1309,8 @@ def main():
             summary_lines.append(f":x: {failed} lead(s) failed to push this run - see failed_leads.csv in the private repo.")
         if retry_failed:
             summary_lines.append(f"({retry_failed} lead(s) from earlier runs are still failing - already reported.)")
+        if recovered:
+            summary_lines.append(f"({recovered} lead(s) that failed earlier went through on retry.)")
     send_slack_message_with_control_buttons("\n".join(summary_lines))
 
 
