@@ -1,0 +1,125 @@
+name: Swiggy QR Lead Sync
+# QR campaign (5352). Separate from "Swiggy Lead Sync" (reservation).
+# Lead data goes only to the PRIVATE repo Swiggy-lead-sync, on its own branch
+# "qr-leads", so the two syncs can never block each other's save.
+
+on:
+  # Same Cloudflare Worker tick as reservation (:45, :50, :55 IST).
+  # Scheduled runs do nothing until the repo variable QR_SYNC_ENABLED is
+  # "true". Set it to "false" to stop the QR sync.
+  repository_dispatch:
+    types: [run_sync]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = read SFTP only, push nothing. live = push leads."
+        type: choice
+        options: [check, live]
+        default: check
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qr-lead-sync
+  cancel-in-progress: false
+
+env:
+  MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'live' }}
+  SLOT: ${{ github.event.client_payload.slot || '' }}
+
+jobs:
+  sync-qr-leads:
+    if: github.event_name == 'workflow_dispatch' || vars.QR_SYNC_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this (public) code repo
+        uses: actions/checkout@v4
+
+      - name: Check out the PRIVATE data repo
+        if: env.MODE == 'live'
+        uses: actions/checkout@v4
+        with:
+          repository: amanbhargava-Squadstack/Swiggy-lead-sync
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: private-data
+
+      - name: Switch to the qr-leads branch
+        if: env.MODE == 'live'
+        run: |
+          cd private-data
+          # Exit code 2 = branch does not exist yet. Anything else is a real
+          # error: stop, because without the archive leads would be re-pushed.
+          rc=0
+          git ls-remote --exit-code --heads origin qr-leads > /dev/null || rc=$?
+          if [ "$rc" = "0" ]; then
+            git fetch -q --depth=1 origin qr-leads
+            git checkout -q -B qr-leads FETCH_HEAD
+          elif [ "$rc" = "2" ]; then
+            git checkout -q --orphan qr-leads
+            git rm -rfq .
+          else
+            exit "$rc"
+          fi
+          mkdir -p qr_leads_archive
+          ln -s private-data/qr_leads_archive ../qr_leads_archive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # paramiko 5.1+ offers post-quantum key exchange (ML-KEM) first.
+      - name: Install dependencies
+        run: pip install "paramiko>=5.1" requests
+
+      - name: Write SFTP private key from secret
+        env:
+          SFTP_KEY: ${{ secrets.SFTP_QR_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$SFTP_KEY" > swiggy_qr_sftp_key.pem
+
+      - name: Run QR lead sync
+        env:
+          SFTP_PRIVATE_KEY_PATH: swiggy_qr_sftp_key.pem
+          QR_API_ENDPOINT: ${{ vars.QR_API_ENDPOINT }}
+          SQUADSTACK_QR_API_TOKEN: ${{ secrets.SQUADSTACK_QR_API_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RUN_SLOT: ${{ env.SLOT }}
+        run: python swiggy_qr_lead_sync.py
+
+      - name: Save the archive to the PRIVATE data repo
+        id: save
+        if: always() && env.MODE == 'live' && hashFiles('private-data/qr_leads_archive/**') != ''
+        working-directory: private-data
+        run: |
+          git config user.name "swiggy-qr-lead-sync"
+          git config user.email "actions@users.noreply.github.com"
+          git add qr_leads_archive/
+          if git diff --cached --quiet; then
+            echo "No archive changes to commit."
+          else
+            git commit -q -m "QR lead archive - run ${{ github.run_id }}"
+            git push -q origin qr-leads
+          fi
+
+      - name: Alert Slack if this run failed
+        if: failure() && env.MODE == 'live'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SAVE_OUTCOME: ${{ steps.save.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$SAVE_OUTCOME" = "failure" ]; then
+            REASON="Could not save the lead archive to the private repo. The next run may push the same leads again."
+          elif [ -f swiggy_qr_sync_data/crash_reported ]; then
+            exit 0   # the script already posted the reason
+          else
+            REASON="Setup failed before the sync could start. No leads were pushed."
+          fi
+          TEXT=":red_circle: *Swiggy QR lead sync FAILED* ($(TZ=Asia/Kolkata date '+%Y-%m-%d %I:%M %p') IST)
+          $REASON
+          <$RUN_URL|Open the run log>"
+          jq -n --arg text "$TEXT" '{text: $text}' |
+            curl -sS --fail --max-time 15 --retry 2 -H 'Content-Type: application/json' -d @- "$SLACK_WEBHOOK_URL"
