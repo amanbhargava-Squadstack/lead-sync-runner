@@ -5,3 +5,7 @@ private-data/
 swiggy_sync_data/
 *.pem
 *.csv
+
+qr_leads_archive
+qr_leads_archive/
+swiggy_qr_sync_data/
